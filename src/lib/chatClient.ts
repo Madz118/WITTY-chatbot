@@ -1,4 +1,4 @@
-import type { ChatApiRequest } from '../types/chat.ts';
+import type { ChatApiRequest, SummarizeApiRequest } from '../types/chat.ts';
 
 export class ChatStreamError extends Error {
   status: number;
@@ -12,6 +12,36 @@ export class ChatStreamError extends Error {
     this.code = code;
     this.retryable = retryable;
   }
+}
+
+export async function summarizeConversation(
+  payload: SummarizeApiRequest,
+  signal?: AbortSignal
+): Promise<string> {
+  const response = await fetch('/api/summarize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  const data = (await response.json().catch(() => ({}))) as {
+    summary?: string;
+    error?: string;
+    code?: string;
+    retryable?: boolean;
+  };
+
+  if (!response.ok || !data.summary) {
+    throw new ChatStreamError(
+      data.error || `Summarization failed (${response.status})`,
+      response.status,
+      data.code || 'SUMMARIZE_ERROR',
+      data.retryable ?? response.status >= 500
+    );
+  }
+
+  return data.summary;
 }
 
 export async function streamWittyReply(

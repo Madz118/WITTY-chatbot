@@ -9,7 +9,12 @@ import {
   classifyGeminiError,
   formatHistoryForGemini,
   validateChatRequest,
+  validateSummarizeRequest,
 } from './src/lib/wittyPrompt.ts';
+import {
+  buildSummarizePrompt,
+  MAX_CARRIED_CONTEXT_CHARS,
+} from './src/lib/conversationManager.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -150,8 +155,8 @@ async function startServer() {
       return;
     }
 
-    const { mode, messages, vibe, stream } = validation.data;
-    const systemInstruction = buildWittySystemInstruction(mode, vibe);
+    const { mode, messages, vibe, carriedContext, stream } = validation.data;
+    const systemInstruction = buildWittySystemInstruction(mode, vibe, carriedContext);
     const contents = formatHistoryForGemini(messages);
 
     if (stream === false) {
@@ -225,6 +230,58 @@ async function startServer() {
         retryable: classified.retryable,
       });
       res.end();
+    }
+  });
+
+  app.post('/api/summarize', async (req: Request, res: Response) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const rate = checkRateLimit(clientIp);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: 'Rate limit reached while compacting conversation.',
+        code: 'RATE_LIMITED',
+        retryable: true,
+      });
+      return;
+    }
+
+    const validation = validateSummarizeRequest(req.body);
+    if (!validation.ok) {
+      res.status(validation.status).json({
+        error: validation.error,
+        code: 'VALIDATION_ERROR',
+        retryable: false,
+      });
+      return;
+    }
+
+    const { mode, messages, previousSummary } = validation.data;
+    const { systemInstruction, userPrompt } = buildSummarizePrompt(
+      messages,
+      previousSummary,
+      mode
+    );
+
+    try {
+      const ai = getGeminiClient();
+      const response = await generateWittyWithFallback(
+        ai,
+        [{ role: 'user', parts: [{ text: userPrompt }] }],
+        systemInstruction
+      );
+      const summary = (response.text ?? '').trim().slice(0, MAX_CARRIED_CONTEXT_CHARS);
+      if (!summary) {
+        throw new Error('Empty summary returned from model.');
+      }
+      res.json({ summary });
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      console.warn('[WITTY /api/summarize fallback]', classified.code, classified.status);
+      res.status(classified.status).json({
+        error: classified.message,
+        code: classified.code,
+        retryable: classified.retryable,
+      });
     }
   });
 

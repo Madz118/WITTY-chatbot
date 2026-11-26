@@ -2,7 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { Homepage } from './components/Homepage';
 import { TopBar } from './components/TopBar';
-import { streamWittyReply } from './lib/chatClient';
+import { streamWittyReply, summarizeConversation } from './lib/chatClient';
+import {
+  buildFallbackSummary,
+  countConversationChars,
+  createContinuedConversation,
+  shouldPrepareSummary,
+  shouldRolloverOnSend,
+} from './lib/conversationManager';
 import { getModeConfig, isValidModeId } from './lib/modes';
 import {
   createNewConversation,
@@ -10,13 +17,15 @@ import {
   loadConversations,
   saveConversations,
 } from './lib/storage';
-import type { ChatMessage, Conversation, WittyModeId } from './types/chat';
+import type { ChatMessage, Conversation, PreparedRolloverSummary, WittyModeId } from './types/chat';
 
 function makeMessageId(): string {
   return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
     : `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
+
+const SUMMARY_TIMEOUT_MS = 5500;
 
 export default function App() {
   const [conversations, setConversations] = useState<Conversation[]>(() => {
@@ -37,6 +46,7 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const conversationsRef = useRef(conversations);
   conversationsRef.current = conversations;
+  const inFlightSummariesRef = useRef<Map<string, Promise<PreparedRolloverSummary>>>(new Map());
 
   useEffect(() => {
     saveConversations(conversations);
@@ -45,42 +55,150 @@ export default function App() {
   const activeConversation =
     conversations.find((c) => c.id === activeId) ?? conversations[0];
 
+  /**
+   * Prepares and caches a compact summary once per (conversationId, messageCount)
+   * without duplicating work or surfacing API errors to the user.
+   */
+  const prepareSummaryOnce = useCallback(
+    (conv: Conversation): Promise<PreparedRolloverSummary> => {
+      if (
+        conv.preparedSummary &&
+        conv.preparedSummary.messageCount === conv.messages.length
+      ) {
+        return Promise.resolve(conv.preparedSummary);
+      }
+
+      const key = `${conv.id}:${conv.messages.length}`;
+      const existingPromise = inFlightSummariesRef.current.get(key);
+      if (existingPromise) {
+        return existingPromise;
+      }
+
+      const messageCountSnapshot = conv.messages.length;
+      const charCountSnapshot = countConversationChars(conv.messages);
+      const messagesSnapshot = conv.messages.map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
+
+      const promise = (async (): Promise<PreparedRolloverSummary> => {
+        let prepared: PreparedRolloverSummary;
+        try {
+          const timeoutController = new AbortController();
+          const timer = setTimeout(() => timeoutController.abort(), SUMMARY_TIMEOUT_MS);
+          try {
+            const summaryText = await summarizeConversation(
+              {
+                mode: conv.mode,
+                messages: messagesSnapshot,
+                previousSummary: conv.carriedContext,
+              },
+              timeoutController.signal
+            );
+            prepared = {
+              text: summaryText,
+              messageCount: messageCountSnapshot,
+              charCount: charCountSnapshot,
+              source: 'ai',
+              createdAt: Date.now(),
+            };
+          } finally {
+            clearTimeout(timer);
+          }
+        } catch {
+          prepared = {
+            text: buildFallbackSummary(messagesSnapshot, conv.carriedContext),
+            messageCount: messageCountSnapshot,
+            charCount: charCountSnapshot,
+            source: 'local',
+            createdAt: Date.now(),
+          };
+        }
+
+        // Persist prepared summary only if it is still relevant (not superseded by an AI summary)
+        setConversations((prev) =>
+          prev.map((c) => {
+            if (c.id !== conv.id) return c;
+            if (c.messages.length !== messageCountSnapshot) return c;
+            return { ...c, preparedSummary: prepared };
+          })
+        );
+
+        return prepared;
+      })().finally(() => {
+        inFlightSummariesRef.current.delete(key);
+      });
+
+      inFlightSummariesRef.current.set(key, promise);
+      return promise;
+    },
+    []
+  );
+
+  // Monitor active conversation length so reloaded or long threads quietly prepare ahead of 4,000 chars
+  useEffect(() => {
+    if (isGenerating || !activeConversation) return;
+    if (shouldPrepareSummary(activeConversation)) {
+      void prepareSummaryOnce(activeConversation);
+    }
+  }, [activeConversation, isGenerating, prepareSummaryOnce]);
+
   const runAssistantTurn = useCallback(
-    async (convId: string, mode: WittyModeId, historyMessages: ChatMessage[], vibe?: string) => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
+    async (
+      convId: string,
+      mode: WittyModeId,
+      historyMessages: ChatMessage[],
+      vibe?: string,
+      carriedContext?: string,
+      options?: {
+        existingAssistantId?: string;
+        existingController?: AbortController;
+      }
+    ) => {
+      let controller: AbortController;
+      if (options?.existingController) {
+        controller = options.existingController;
+      } else {
+        abortRef.current?.abort();
+        controller = new AbortController();
+        abortRef.current = controller;
+      }
 
       setIsGenerating(true);
       setErrorMessage(null);
 
-      const assistantId = makeMessageId();
-      const placeholderMessage: ChatMessage = {
-        id: assistantId,
-        role: 'assistant',
-        content: '',
-        createdAt: Date.now(),
-        mode,
-        meta: vibe ? { vibe } : undefined,
-      };
+      const assistantId = options?.existingAssistantId ?? makeMessageId();
+      if (!options?.existingAssistantId) {
+        const placeholderMessage: ChatMessage = {
+          id: assistantId,
+          role: 'assistant',
+          content: '',
+          createdAt: Date.now(),
+          mode,
+          meta: vibe ? { vibe } : undefined,
+        };
 
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === convId
-            ? {
-                ...c,
-                messages: [...historyMessages, placeholderMessage],
-                updatedAt: Date.now(),
-              }
-            : c
-        )
-      );
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === convId
+              ? {
+                  ...c,
+                  messages: [...historyMessages, placeholderMessage],
+                  updatedAt: Date.now(),
+                }
+              : c
+          )
+        );
+      }
+
+      let streamedSuccessfully = false;
 
       try {
         await streamWittyReply(
           {
             mode,
             vibe,
+            carriedContext,
             messages: historyMessages.map((m) => ({
               role: m.role,
               content: m.content,
@@ -105,6 +223,7 @@ export default function App() {
             },
           }
         );
+        streamedSuccessfully = true;
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') {
           return;
@@ -132,13 +251,20 @@ export default function App() {
           abortRef.current = null;
         }
         setIsGenerating(false);
+
+        if (streamedSuccessfully) {
+          const latestConv = conversationsRef.current.find((c) => c.id === convId);
+          if (latestConv && shouldPrepareSummary(latestConv)) {
+            void prepareSummaryOnce(latestConv);
+          }
+        }
       }
     },
-    []
+    [prepareSummaryOnce]
   );
 
   const handleSendMessage = useCallback(
-    (text: string, vibe?: string, targetConvId?: string, overrideMode?: WittyModeId) => {
+    async (text: string, vibe?: string, targetConvId?: string, overrideMode?: WittyModeId) => {
       const trimmed = text.trim();
       if (!trimmed) return;
 
@@ -156,8 +282,103 @@ export default function App() {
         meta: vibe ? { vibe } : undefined,
       };
 
+      if (shouldRolloverOnSend(targetConv, trimmed)) {
+        abortRef.current?.abort();
+        const controller = new AbortController();
+        abortRef.current = controller;
+        setIsGenerating(true);
+        setErrorMessage(null);
+
+        const cachedReady =
+          targetConv.preparedSummary &&
+          targetConv.preparedSummary.messageCount === targetConv.messages.length
+            ? targetConv.preparedSummary.text
+            : null;
+
+        const initialSummary =
+          cachedReady ??
+          buildFallbackSummary(targetConv.messages, targetConv.carriedContext);
+
+        const { updatedParent, nextConversation } = createContinuedConversation(
+          targetConv,
+          initialSummary,
+          effectiveMode
+        );
+
+        const assistantId = makeMessageId();
+        const assistantPlaceholder: ChatMessage = {
+          id: assistantId,
+          role: 'assistant',
+          content: '',
+          createdAt: Date.now(),
+          mode: effectiveMode,
+          meta: vibe ? { vibe } : undefined,
+        };
+
+        const nextHistory = [userMessage];
+        const populatedNextConv: Conversation = {
+          ...nextConversation,
+          messages: [userMessage, assistantPlaceholder],
+          updatedAt: Date.now(),
+        };
+
+        // Keep full prior conversation history intact while switching seamlessly into the continued thread
+        setConversations((prev) => [
+          populatedNextConv,
+          ...prev.map((c) => (c.id === updatedParent.id ? updatedParent : c)),
+        ]);
+        setActiveId(populatedNextConv.id);
+
+        let finalContext = initialSummary;
+        if (!cachedReady) {
+          try {
+            const prepared = await prepareSummaryOnce(targetConv);
+            if (controller.signal.aborted) {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === populatedNextConv.id
+                    ? {
+                        ...c,
+                        messages: c.messages.filter(
+                          (m) => m.id !== assistantId || m.content.trim().length > 0
+                        ),
+                      }
+                    : c
+                )
+              );
+              return;
+            }
+            if (prepared.text.trim()) {
+              finalContext = prepared.text.trim();
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === populatedNextConv.id ? { ...c, carriedContext: finalContext } : c
+                )
+              );
+            }
+          } catch {
+            // Keep deterministic fallback context seamlessly
+          }
+        }
+
+        if (controller.signal.aborted) return;
+
+        void runAssistantTurn(
+          populatedNextConv.id,
+          effectiveMode,
+          nextHistory,
+          vibe,
+          finalContext,
+          {
+            existingAssistantId: assistantId,
+            existingController: controller,
+          }
+        );
+        return;
+      }
+
       const nextMessages = [...targetConv.messages, userMessage];
-      const shouldUpdateTitle = targetConv.messages.length === 0;
+      const shouldUpdateTitle = targetConv.messages.length === 0 && !targetConv.continuedFrom;
 
       setConversations((prev) =>
         prev.map((c) =>
@@ -175,9 +396,15 @@ export default function App() {
         )
       );
 
-      void runAssistantTurn(convId, effectiveMode, nextMessages, vibe);
+      void runAssistantTurn(
+        convId,
+        effectiveMode,
+        nextMessages,
+        vibe,
+        targetConv.carriedContext
+      );
     },
-    [activeConversation, runAssistantTurn]
+    [activeConversation, prepareSummaryOnce, runAssistantTurn]
   );
 
   const handleStartChat = useCallback(
@@ -186,7 +413,6 @@ export default function App() {
         options?.mode && isValidModeId(options.mode) ? options.mode : 'friend-mode';
       const modeCfg = getModeConfig(requestedMode);
 
-      // Reuse an existing empty conversation in the same mode if no prompt, or create a fresh one
       const freshConv = createNewConversation(requestedMode);
       setConversations((prev) => [freshConv, ...prev]);
       setActiveId(freshConv.id);
@@ -194,7 +420,6 @@ export default function App() {
       setView('chat');
 
       if (options?.initialPrompt?.trim()) {
-        // Trigger immediately on next state cycle using explicit targetConvId & mode
         const userMessage: ChatMessage = {
           id: makeMessageId(),
           role: 'user',
@@ -275,7 +500,16 @@ export default function App() {
     setConversations((prev) =>
       prev.map((c) =>
         c.id === activeConversation.id
-          ? { ...c, title: modeCfg.name, messages: [], updatedAt: Date.now() }
+          ? {
+              ...c,
+              title: modeCfg.name,
+              messages: [],
+              carriedContext: undefined,
+              continuedFrom: undefined,
+              continuedToId: undefined,
+              preparedSummary: undefined,
+              updatedAt: Date.now(),
+            }
           : c
       )
     );
@@ -319,7 +553,8 @@ export default function App() {
       activeConversation.id,
       activeConversation.mode,
       historyUpToUser,
-      vibe
+      vibe,
+      activeConversation.carriedContext
     );
   }, [activeConversation, isGenerating, runAssistantTurn]);
 
@@ -363,7 +598,9 @@ export default function App() {
           onDeleteConversation={handleDeleteConversation}
           onClearConversation={handleClearConversation}
           onChangeMode={handleChangeMode}
-          onSendMessage={(text, vibe) => handleSendMessage(text, vibe)}
+          onSendMessage={(text, vibe) => {
+            void handleSendMessage(text, vibe);
+          }}
           onRegenerateLast={handleRegenerateLast}
           onRetryLast={handleRetryLast}
           onStopGenerating={handleStopGenerating}

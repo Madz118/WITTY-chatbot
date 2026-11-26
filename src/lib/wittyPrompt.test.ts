@@ -5,6 +5,7 @@ import {
   classifyGeminiError,
   formatHistoryForGemini,
   validateChatRequest,
+  validateSummarizeRequest,
 } from './wittyPrompt.ts';
 import { EXAMPLE_STARTERS, getModeConfig, isValidModeId, WITTY_MODES } from './modes.ts';
 
@@ -30,7 +31,7 @@ test('all 8 requested interaction modes are defined with valid configs', () => {
   assert.equal(EXAMPLE_STARTERS.length, 5);
 });
 
-test('system instruction enforces personality, anti-cliche rules, empathy, and mode shift', () => {
+test('system instruction enforces personality, anti-cliche rules, empathy, mode shift, and carriedContext', () => {
   const roastPrompt = buildWittySystemInstruction('roast-me', 'Extra Spicy');
   assert.match(roastPrompt, /ROAST ME/);
   assert.match(roastPrompt, /Extra Spicy/);
@@ -40,6 +41,15 @@ test('system instruction enforces personality, anti-cliche rules, empathy, and m
   const replyPrompt = buildWittySystemInstruction('reply-generator', 'Petty');
   assert.match(replyPrompt, /REPLY GENERATOR/);
   assert.match(replyPrompt, /Petty/);
+
+  const continuedPrompt = buildWittySystemInstruction(
+    'friend-mode',
+    undefined,
+    'User name is Alex, prefers iced matcha, prepping for Tuesday pitch.'
+  );
+  assert.match(continuedPrompt, /RESTORED CONVERSATION CONTEXT/);
+  assert.match(continuedPrompt, /iced matcha/);
+  assert.match(continuedPrompt, /without asking the user to repeat/i);
 });
 
 test('formatHistoryForGemini merges consecutive same-role messages and strips leading model turns', () => {
@@ -58,7 +68,7 @@ test('formatHistoryForGemini merges consecutive same-role messages and strips le
   assert.equal(formatted[1].parts[0].text, 'Always.');
 });
 
-test('validateChatRequest rejects empty or invalid payloads and accepts valid requests', () => {
+test('validateChatRequest rejects empty or invalid payloads and accepts valid requests with carriedContext', () => {
   const emptyRes = validateChatRequest({ mode: 'friend-mode', messages: [] });
   assert.equal(emptyRes.ok, false);
 
@@ -72,12 +82,32 @@ test('validateChatRequest rejects empty or invalid payloads and accepts valid re
     mode: 'reality-check',
     messages: [{ role: 'user', content: 'Should I text my ex?' }],
     vibe: 'Brutally Honest',
+    carriedContext: 'User already decided not to double-text.',
   });
   assert.equal(validRes.ok, true);
   if (validRes.ok) {
     assert.equal(validRes.data.mode, 'reality-check');
     assert.equal(validRes.data.vibe, 'Brutally Honest');
+    assert.equal(validRes.data.carriedContext, 'User already decided not to double-text.');
     assert.equal(validRes.data.messages.length, 1);
+  }
+});
+
+test('validateSummarizeRequest validates message arrays and optional previousSummary', () => {
+  assert.equal(validateSummarizeRequest({ messages: [] }).ok, false);
+
+  const okRes = validateSummarizeRequest({
+    mode: 'friend-mode',
+    messages: [
+      { role: 'user', content: 'I live in Austin.' },
+      { role: 'assistant', content: 'Austin tacos > sleep.' },
+    ],
+    previousSummary: 'Earlier user mentioned hating Mondays.',
+  });
+  assert.equal(okRes.ok, true);
+  if (okRes.ok) {
+    assert.equal(okRes.data.messages.length, 2);
+    assert.equal(okRes.data.previousSummary, 'Earlier user mentioned hating Mondays.');
   }
 });
 

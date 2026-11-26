@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   AlertCircle,
+  ArrowDownRight,
+  ArrowUpLeft,
   Check,
   Copy,
   Flame,
@@ -186,6 +188,13 @@ export function ChatWorkspace({
   const lastAssistantId =
     [...activeConversation.messages].reverse().find((m) => m.role === 'assistant')?.id ?? null;
 
+  const parentConversation = activeConversation.continuedFrom
+    ? conversations.find((c) => c.id === activeConversation.continuedFrom?.id) ?? null
+    : null;
+  const nextConversation = activeConversation.continuedToId
+    ? conversations.find((c) => c.id === activeConversation.continuedToId) ?? null
+    : null;
+
   const sidebarContent = (
     <div className="flex flex-col h-full bg-[#131319] border-r border-white/[0.07]">
       <div className="p-4 border-b border-white/[0.07] flex items-center justify-between gap-2">
@@ -274,6 +283,7 @@ export function ChatWorkspace({
                 </p>
                 <p className="text-[11px] text-[#A1A1AA] truncate mt-0.5">
                   {modeLabel} · {conv.messages.length} msgs
+                  {conv.continuedToId ? ' · continued' : ''}
                 </p>
               </button>
               {conversations.length > 1 && (
@@ -379,6 +389,30 @@ export function ChatWorkspace({
           data-testid="chat-message-list"
         >
           <div className="max-w-3xl mx-auto space-y-6">
+            {activeConversation.continuedFrom && (
+              <div className="flex items-center justify-center">
+                {parentConversation ? (
+                  <button
+                    type="button"
+                    onClick={() => onSelectConversation(parentConversation.id)}
+                    className="inline-flex items-center gap-1.5 text-xs text-[#A1A1AA] hover:text-[#22D3EE] transition-colors py-1 cursor-pointer"
+                  >
+                    <ArrowUpLeft className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      Continued from{' '}
+                      <span className="text-[#F8FAFC]/85 underline decoration-white/20 underline-offset-4">
+                        {parentConversation.title}
+                      </span>
+                    </span>
+                  </button>
+                ) : (
+                  <span className="text-xs text-[#A1A1AA]/80 py-1">
+                    Continued from earlier chat
+                  </span>
+                )}
+              </div>
+            )}
+
             {activeConversation.messages.length === 0 ? (
               <div className="py-10 sm:py-16 flex flex-col items-center text-center">
                 <WittyAvatar size="lg" />
@@ -513,6 +547,24 @@ export function ChatWorkspace({
                   </div>
                 );
               })
+            )}
+
+            {nextConversation && (
+              <div className="pt-2 flex items-center justify-center border-t border-white/[0.06]">
+                <button
+                  type="button"
+                  onClick={() => onSelectConversation(nextConversation.id)}
+                  className="inline-flex items-center gap-1.5 text-xs text-[#A1A1AA] hover:text-[#22D3EE] transition-colors py-2 cursor-pointer"
+                >
+                  <ArrowDownRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    Continued in{' '}
+                    <span className="text-[#F8FAFC]/85 underline decoration-white/20 underline-offset-4">
+                      {nextConversation.title}
+                    </span>
+                  </span>
+                </button>
+              </div>
             )}
 
             {/* Inline Error State */}

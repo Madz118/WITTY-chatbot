@@ -1,4 +1,9 @@
-import type { ChatApiRequest, MessageRole, WittyModeId } from '../types/chat.ts';
+import type {
+  ChatApiRequest,
+  MessageRole,
+  SummarizeApiRequest,
+  WittyModeId,
+} from '../types/chat.ts';
 import { getModeConfig, isValidModeId } from './modes.ts';
 
 const MAX_MESSAGES_IN_CONTEXT = 30;
@@ -39,9 +44,23 @@ ACTIVE MODE: WHAT IF
 Run an interactive hypothetical scenario with the user. Either riff on the user's "What if..." premise or pitch an absurdly specific scenario yourself, lay out the hilarious stakes or weird constraints, and end with a fun choice or question that keeps the back-and-forth going.`,
 };
 
-export function buildWittySystemInstruction(mode: WittyModeId, vibe?: string): string {
+export function buildWittySystemInstruction(
+  mode: WittyModeId,
+  vibe?: string,
+  carriedContext?: string
+): string {
   const modeConfig = getModeConfig(mode);
   const vibeLine = vibe && vibe.trim() ? `\nPreferred tone/vibe from user: ${vibe.trim()}.` : '';
+  const memoryBlock =
+    carriedContext && carriedContext.trim()
+      ? `\n\nRESTORED CONVERSATION CONTEXT (from earlier in this same chat):
+${carriedContext.trim()}
+
+CONTINUATION RULES:
+- Treat the restored context above as lived shared memory with this user.
+- Continue naturally without asking the user to repeat anything or mentioning summaries/limits.
+- Do not repeat jokes or advice you already gave in the restored context.`
+      : '';
 
   return `You are WITTY — "Your favourite internet friend, with absolutely no filter (almost)."
 
@@ -59,7 +78,7 @@ EMOTIONAL INTELLIGENCE & SAFETY:
 - If you don't know a factual detail, admit it plainly without inventing facts.
 - When giving practical help (career, college, productivity, social media bios/captions, communication), deliver genuinely useful, accurate, clever advice.
 
-${MODE_INSTRUCTIONS[modeConfig.id]}${vibeLine}`.trim();
+${MODE_INSTRUCTIONS[modeConfig.id]}${vibeLine}${memoryBlock}`.trim();
 }
 
 export interface GeminiContentItem {
@@ -145,6 +164,10 @@ export function validateChatRequest(body: unknown): ValidationResult {
 
   const vibe =
     typeof record.vibe === 'string' ? record.vibe.trim().slice(0, 60) : undefined;
+  const carriedContext =
+    typeof record.carriedContext === 'string'
+      ? record.carriedContext.trim().slice(0, 2000) || undefined
+      : undefined;
   const stream = record.stream !== false;
 
   return {
@@ -153,7 +176,54 @@ export function validateChatRequest(body: unknown): ValidationResult {
       mode,
       messages: sanitizedMessages,
       vibe,
+      carriedContext,
       stream,
+    },
+  };
+}
+
+export type SummarizeValidationResult =
+  | { ok: true; data: SummarizeApiRequest }
+  | { ok: false; error: string; status: number };
+
+export function validateSummarizeRequest(body: unknown): SummarizeValidationResult {
+  if (!body || typeof body !== 'object') {
+    return { ok: false, error: 'Invalid request body.', status: 400 };
+  }
+
+  const record = body as Record<string, unknown>;
+  const mode: WittyModeId = isValidModeId(record.mode) ? record.mode : 'friend-mode';
+
+  if (!Array.isArray(record.messages) || record.messages.length === 0) {
+    return { ok: false, error: 'Messages are required to summarize.', status: 400 };
+  }
+
+  const sanitizedMessages: Array<{ role: MessageRole; content: string }> = [];
+  for (const item of record.messages.slice(-MAX_MESSAGES_IN_CONTEXT)) {
+    if (!item || typeof item !== 'object') continue;
+    const msg = item as Record<string, unknown>;
+    if (msg.role !== 'user' && msg.role !== 'assistant') continue;
+    if (typeof msg.content !== 'string') continue;
+    const content = msg.content.trim().slice(0, MAX_MESSAGE_LENGTH);
+    if (!content) continue;
+    sanitizedMessages.push({ role: msg.role, content });
+  }
+
+  if (sanitizedMessages.length === 0) {
+    return { ok: false, error: 'No valid messages to summarize.', status: 400 };
+  }
+
+  const previousSummary =
+    typeof record.previousSummary === 'string'
+      ? record.previousSummary.trim().slice(0, 2000) || undefined
+      : undefined;
+
+  return {
+    ok: true,
+    data: {
+      mode,
+      messages: sanitizedMessages,
+      previousSummary,
     },
   };
 }

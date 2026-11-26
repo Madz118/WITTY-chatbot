@@ -23,6 +23,14 @@ export interface ChatMessage {
   };
 }
 
+export interface PreparedRolloverSummary {
+  text: string;
+  messageCount: number;
+  charCount: number;
+  source: 'ai' | 'local';
+  createdAt: number;
+}
+
 export interface Conversation {
   id: string;
   title: string;
@@ -30,6 +38,17 @@ export interface Conversation {
   messages: ChatMessage[];
   createdAt: number;
   updatedAt: number;
+  /** Compact memory carried over automatically when a previous thread approached the character limit */
+  carriedContext?: string;
+  /** Link to the preceding conversation in a continued thread */
+  continuedFrom?: {
+    id: string;
+    title: string;
+  };
+  /** Link to the newer conversation once this thread has rolled over */
+  continuedToId?: string;
+  /** Background-prepared summary ready for seamless rollover without duplicate summarization */
+  preparedSummary?: PreparedRolloverSummary;
   /** Extension point for future auth, sharing, and persona customization */
   personaId?: string;
   sharedId?: string;
@@ -54,7 +73,14 @@ export interface ChatApiRequest {
   mode: WittyModeId;
   messages: Array<{ role: MessageRole; content: string }>;
   vibe?: string;
+  carriedContext?: string;
   stream?: boolean;
+}
+
+export interface SummarizeApiRequest {
+  mode: WittyModeId;
+  messages: Array<{ role: MessageRole; content: string }>;
+  previousSummary?: string;
 }
 
 export interface StorageProvider {
